@@ -1,6 +1,10 @@
 def keep_body_chunks(df):
-    """Drop bibliography / formula-noise chunks; keep body text."""
+    """Drop bibliography / formula-noise chunks; keep body text. Drops are logged."""
+    import json
     import re
+    from pathlib import Path
+
+    EXPORT_PATH = r"{{KB_EXPORT_PATH}}"
 
     if df is None or getattr(df, "empty", True) or "cleaned_chunk" not in df.columns:
         return df
@@ -44,25 +48,51 @@ def keep_body_chunks(df):
             return True
         return False
 
+    equation_re = re.compile(r"=|\\(frac|sum|int|sqrt|partial|nabla|cdot|times|approx|leq|geq)\b")
+
     def is_formula_noise(t):
-        # Pure formula dumps / author superscript lists — drop, don't try to recover
-        if t.count("$^{") >= 6 and len(t) < 450:
+        # Author/affiliation superscript lists are noise; real equations are knowledge
+        if t.count("$^{") >= 6 and len(t) < 450 and not equation_re.search(t):
             return True
-        if t.count("$") >= 12 and len(re.findall(r"[\u4e00-\u9fff]", t)) < 20 and len(t) < 500:
+        if (
+            t.count("$") >= 12
+            and len(re.findall(r"[\u4e00-\u9fff]", t)) < 20
+            and len(t) < 500
+            and not equation_re.search(t)
+        ):
             return True
         if re.match(r"^[\s,A-Za-z\-\.]+\$\{\^", t) and len(t) < 350:
             return True
         return False
 
-    def keep(text):
+    def drop_reason(text):
         t = str(text or "").strip()
         if len(t) < 80:
-            return False
+            return "too_short"
         if is_refs_chunk(t):
-            return False
+            return "bibliography"
         if is_formula_noise(t):
-            return False
-        return True
+            return "formula_noise"
+        return ""
 
-    mask = df["cleaned_chunk"].map(keep)
-    return df.loc[mask].reset_index(drop=True)
+    reasons = df["cleaned_chunk"].map(drop_reason)
+    dropped = df.loc[reasons != ""].assign(drop_reason=reasons[reasons != ""])
+
+    if "{{" not in EXPORT_PATH and len(dropped):
+        keep_cols = [c for c in (
+            "run_id", "source", "chunk_idx", "drop_reason", "cleaned_chunk",
+        ) if c in dropped.columns]
+        with Path(EXPORT_PATH + ".rejects.jsonl").open("a", encoding="utf-8") as f:
+            for rec in dropped.loc[:, keep_cols].to_dict(orient="records"):
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    if "{{" not in EXPORT_PATH:
+        run_id = str(df["run_id"].iloc[0]) if "run_id" in df.columns else ""
+        with Path(EXPORT_PATH + ".runlog.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "run_id": run_id,
+                "step": "keep_body_chunks",
+                "chunks_in": int(len(df)),
+                "kept": int((reasons == "").sum()),
+                "dropped": dropped["drop_reason"].value_counts().to_dict() if len(dropped) else {},
+            }, ensure_ascii=False) + "\n")
+    return df.loc[reasons == ""].reset_index(drop=True)

@@ -1,0 +1,150 @@
+{
+  "name": "KB Figure Blocks (MinerU Markdown figures → described JSONL)",
+  "description": "Portable DataFlow-WebUI pipeline: read MinerU full.md, bind each figure to caption/legend/body mentions, describe with a vision model, export figure blocks for the knowledge base. Caption/legend/body-mention binding, logo & tiny-image filtering, skip already-described figures, description QA, incremental export (kb-figure-2.0).",
+  "placeholders": {
+    "VISION_SERVING_ID": "WebUI Serving id of a vision-capable OpenAI-compatible model",
+    "FIGURE_EXPORT_PATH": "Output JSONL, e.g. backend/data/kb_corpus/figure_blocks.jsonl"
+  },
+  "input_dataset": {
+    "format": "jsonl",
+    "required_columns": [
+      "source",
+      "kind",
+      "text_path"
+    ],
+    "comment": "text_path = MinerU full.md (images/ folder next to it); source = original PDF path"
+  },
+  "tags": [
+    "figure",
+    "kb",
+    "portable",
+    "dataflow-webui"
+  ],
+  "version": "2.0.0",
+  "source_pipeline_name": "CNKI 论文插图说明",
+  "config": {
+    "file_path": "",
+    "input_dataset": {
+      "id": null,
+      "location": [
+        40.0,
+        40.0
+      ],
+      "comment": "Register a JSONL whose rows point at already-parsed MinerU full.md files."
+    },
+    "operators": [
+      {
+        "name": "PandasOperator",
+        "params": {
+          "init": [
+            {
+              "name": "process_fn",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": [
+                "def extract_figure_jobs(df):\n    \"\"\"One row per usable figure: caption, legend, body mentions, metadata, VQA input.\"\"\"\n    import base64\n    import hashlib\n    import io\n    import json\n    import re\n    from pathlib import Path\n    import pandas as pd\n\n    EXPORT_PATH = r\"{{FIGURE_EXPORT_PATH}}\"\n    SKIP_DONE = True\n    MAX_EDGE = 1024\n    MIN_EDGE = 80\n    MIN_AREA = 120 * 120\n    MAX_ASPECT = 8.0\n    REPEAT_DOCS_AS_LOGO = 3\n\n    cols = [\n        \"figure_id\", \"source\", \"kind\", \"text_path\", \"image_path\", \"image_sha1\",\n        \"figure_label\", \"figure_kind\", \"caption\", \"caption_en\", \"legend\",\n        \"body_mentions\", \"doc_type\", \"year\", \"title\", \"vqa_input\",\n    ]\n    if df is None or getattr(df, \"empty\", True) or \"text_path\" not in df.columns:\n        return pd.DataFrame(columns=cols)\n\n    img_re = re.compile(r\"!\\[[^\\]]*\\]\\(([^)\\s]+\\.(?:jpe?g|png|webp|gif|bmp))\\)\", re.I)\n    tag_re = re.compile(r\"</?(?:sub|sup|span|b|i|em|strong)[^>]*>\", re.I)\n    cap_re = re.compile(\n        r\"^\\s*(图|圖|表)\\s*([0-9０-９]+(?:[\\-－—.．][0-9０-９]+)?|[一二三四五六七八九十]+)\\s*[\\u3000 ：:.．]?\\s*(.*)$\"\n    )\n    cap_en_re = re.compile(r\"^\\s*(Fig(?:ure)?|Table|Fi)\\s*[.．]?\\s*\\d+\", re.I)\n    legend_re = re.compile(r\"[—–\\-]{2,}|^\\s*[（(]?[a-zA-Z0-9][)）]\\s*\\S|^\\s*注[:：]\")\n\n    def clean_line(s):\n        s = tag_re.sub(\"\", str(s or \"\"))\n        s = s.replace(\"\\u3000\", \" \")\n        return re.sub(r\"[ \\t]+\", \" \", s).strip()\n\n    def find_caption(lines, idx):\n        \"\"\"Look after the image first (CNKI layout), then before it.\"\"\"\n        legend, caption, caption_en, label, fkind = [], \"\", \"\", \"\", \"\"\n        seen = 0\n        for line in lines[idx + 1:]:\n            s = clean_line(line)\n            if not s:\n                continue\n            if img_re.search(line) or s.startswith(\"#\"):\n                break\n            seen += 1\n            m = cap_re.match(s)\n            if m and not caption:\n                caption = s\n                label = \"%s%s\" % (m.group(1), m.group(2))\n                fkind = \"table_image\" if m.group(1) == \"表\" else \"figure\"\n                continue\n            if caption and cap_en_re.match(s) and not caption_en:\n                caption_en = s\n                break\n            if caption:\n                break\n            if legend_re.search(s) and len(s) < 300:\n                legend.append(s)\n            if seen >= 4:\n                break\n        if not caption:\n            back = 0\n            for line in reversed(lines[max(0, idx - 4):idx]):\n                s = clean_line(line)\n                if not s:\n                    continue\n                back += 1\n                m = cap_re.match(s)\n                if m:\n                    caption = s\n                    label = \"%s%s\" % (m.group(1), m.group(2))\n                    fkind = \"table_image\" if m.group(1) == \"表\" else \"figure\"\n                    break\n                if back >= 2:\n                    break\n        return caption, caption_en, \"\\n\".join(legend), label, fkind or \"figure\"\n\n    def body_mentions(text, label, caption):\n        if not label:\n            return \"\"\n        num = re.escape(label[1:])\n        kind = re.escape(label[0])\n        pat = re.compile(r\"[^。！？\\n]*%s\\s*%s(?![0-9])[^。！？\\n]*[。！？]?\" % (kind, num))\n        out = []\n        for m in pat.finditer(text):\n            s = clean_line(m.group(0))\n            if not s or s == caption or cap_re.match(s):\n                continue\n            if s not in out:\n                out.append(s[:200])\n            if len(out) >= 2:\n                break\n        return \"\\n\".join(out)\n\n    def meta(source, kind):\n        path = str(source or \"\")\n        name = Path(path).stem\n        low = path.lower()\n        kind_l = str(kind or \"\").lower().strip()\n        if (\"官微\" in path) or (\"官网\" in path) or (\"wechat\" in low):\n            doc_type = \"wechat\"\n        elif \"cnki\" in low or kind_l == \"cnki\":\n            doc_type = \"cnki\"\n        else:\n            doc_type = kind_l or \"unknown\"\n        date_m = re.search(r\"(19|20)\\d{2}-\\d{2}-\\d{2}\", name)\n        year_m = re.search(r\"(?<!\\d)((?:19|20)\\d{2})(?!\\d)\", name)\n        year = date_m.group(0)[:4] if date_m else (year_m.group(1) if year_m else \"\")\n        title = name.split(date_m.group(0), 1)[-1].lstrip(\"_- \") if date_m else name\n        title = re.sub(r\"^(?:19|20)\\d{2}[_:\\-\\s]+\", \"\", title).strip() or name\n        return doc_type, year, title\n\n    def load_image(path):\n        raw = Path(path).read_bytes()\n        sha = hashlib.sha1(raw).hexdigest()\n        size = None\n        try:\n            from PIL import Image\n            im = Image.open(io.BytesIO(raw))\n            size = im.size\n        except Exception:\n            im = None\n        return raw, sha, size, im\n\n    def data_url(raw, im, path):\n        mime = \"image/jpeg\"\n        if im is not None:\n            try:\n                im = im.convert(\"RGB\")\n                w, h = im.size\n                scale = min(1.0, float(MAX_EDGE) / float(max(w, h, 1)))\n                if scale < 1.0:\n                    im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))))\n                buf = io.BytesIO()\n                im.save(buf, format=\"JPEG\", quality=70)\n                raw = buf.getvalue()\n            except Exception:\n                im = None\n        if im is None:\n            mime = {\n                \".png\": \"image/png\",\n                \".webp\": \"image/webp\",\n                \".gif\": \"image/gif\",\n            }.get(Path(path).suffix.lower(), \"image/jpeg\")\n        return \"data:%s;base64,%s\" % (mime, base64.b64encode(raw).decode(\"ascii\"))\n\n    done = set()\n    if SKIP_DONE and \"{{\" not in EXPORT_PATH:\n        p = Path(EXPORT_PATH)\n        if p.is_file():\n            for line in p.read_text(encoding=\"utf-8\", errors=\"ignore\").splitlines():\n                try:\n                    rec = json.loads(line)\n                except Exception:\n                    continue\n                if rec.get(\"desc_ok\") and rec.get(\"figure_id\"):\n                    done.add(rec[\"figure_id\"])\n\n    # Pass 1: collect candidates and per-image doc counts (logos repeat across papers)\n    cands = []\n    sha_docs = {}\n    for rec in df.to_dict(orient=\"records\"):\n        md_path = Path(str(rec.get(\"text_path\") or \"\"))\n        if not md_path.is_file():\n            continue\n        text = md_path.read_text(encoding=\"utf-8\", errors=\"ignore\")\n        lines = text.splitlines()\n        seen_in_doc = set()\n        for idx, line in enumerate(lines):\n            m = img_re.search(line)\n            if not m:\n                continue\n            image_path = (md_path.parent / m.group(1)).resolve()\n            if not image_path.is_file():\n                continue\n            _, sha, size, _ = load_image(image_path)\n            if sha in seen_in_doc:\n                continue\n            seen_in_doc.add(sha)\n            sha_docs.setdefault(sha, set()).add(str(md_path))\n            cands.append((rec, md_path, text, lines, idx, image_path, sha, size))\n\n    stats = {\n        \"documents\": int(len(df)),\n        \"images_found\": len(cands),\n        \"skipped_logo_repeated\": 0,\n        \"skipped_too_small\": 0,\n        \"skipped_extreme_aspect\": 0,\n        \"skipped_already_described\": 0,\n        \"no_caption\": 0,\n        \"sent_to_vision\": 0,\n    }\n    rows = []\n    for rec, md_path, text, lines, idx, image_path, sha, size in cands:\n        if len(sha_docs.get(sha, ())) >= REPEAT_DOCS_AS_LOGO:\n            stats[\"skipped_logo_repeated\"] += 1\n            continue\n        if size:\n            w, h = size\n            if min(w, h) < MIN_EDGE or w * h < MIN_AREA:\n                stats[\"skipped_too_small\"] += 1\n                continue\n            if max(w, h) / float(max(1, min(w, h))) > MAX_ASPECT:\n                stats[\"skipped_extreme_aspect\"] += 1\n                continue\n        source = rec.get(\"source\") or \"\"\n        figure_id = hashlib.sha1((str(source) + \"\\n\" + sha).encode(\"utf-8\")).hexdigest()[:16]\n        if figure_id in done:\n            stats[\"skipped_already_described\"] += 1\n            continue\n        caption, caption_en, legend, label, fkind = find_caption(lines, idx)\n        if not caption:\n            stats[\"no_caption\"] += 1\n        mentions = body_mentions(text, label, caption)\n        doc_type, year, title = meta(source, rec.get(\"kind\"))\n        label = label or \"未编号插图\"\n        raw, _, _, im = load_image(image_path)\n        parts = [\n            \"这是一篇期刊论文中的%s。\" % (\"表格截图\" if fkind == \"table_image\" else \"插图\"),\n            \"请用简体中文写 2 到 5 句说明，供知识库检索使用：\",\n            \"1. 先说明图的类型（装置示意图、流程图、曲线图、柱状图、照片、表格等）；\",\n            \"2. 再描述图中看得见的内容：组成部件、坐标轴含义、曲线或数据趋势、标注文字；\",\n            \"3. 只写图中能看清或图注已给出的数字，看不清就写「图中数值不可辨」，不要推测；\",\n            \"4. 不要输出标题、列表符号或 Markdown。\",\n            \"论文题目：%s\" % (title or \"（未知）\"),\n            \"图注：%s\" % (caption or \"（原文没有图注）\"),\n        ]\n        if caption_en:\n            parts.append(\"英文图注：%s\" % caption_en)\n        if legend:\n            parts.append(\"图例：%s\" % legend)\n        if mentions:\n            parts.append(\"正文提及：%s\" % mentions)\n        rows.append({\n            \"figure_id\": figure_id,\n            \"source\": source,\n            \"kind\": rec.get(\"kind\") or \"\",\n            \"text_path\": str(md_path),\n            \"image_path\": str(image_path),\n            \"image_sha1\": sha,\n            \"figure_label\": label,\n            \"figure_kind\": fkind,\n            \"caption\": caption,\n            \"caption_en\": caption_en,\n            \"legend\": legend,\n            \"body_mentions\": mentions,\n            \"doc_type\": doc_type,\n            \"year\": year,\n            \"title\": title,\n            \"vqa_input\": [\n                {\"type\": \"image_url\", \"image_url\": {\"url\": data_url(raw, im, image_path)}},\n                {\"type\": \"text\", \"text\": \"\\n\".join(parts)},\n            ],\n        })\n    stats[\"sent_to_vision\"] = len(rows)\n    if \"{{\" not in EXPORT_PATH:\n        stats_path = Path(EXPORT_PATH + \".extract_stats.json\")\n        stats_path.parent.mkdir(parents=True, exist_ok=True)\n        stats_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding=\"utf-8\")\n    if not rows:\n        return pd.DataFrame(columns=cols)\n    return pd.DataFrame(rows, columns=cols)\n"
+              ]
+            }
+          ],
+          "run": [
+            {
+              "name": "storage",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": null
+            },
+            {
+              "name": "output_key",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": "vqa_input"
+            }
+          ]
+        },
+        "location": [
+          360.0,
+          40.0
+        ],
+        "comment": "One row per usable figure: bind caption/legend/body mentions, drop logos and tiny images, skip figures already described."
+      },
+      {
+        "name": "PromptedVQAGenerator",
+        "params": {
+          "init": [
+            {
+              "name": "llm_serving",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": "{{VISION_SERVING_ID}}"
+            },
+            {
+              "name": "system_prompt",
+              "default_value": "You are a helpful assistant.",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": "你是论文插图说明助手。只根据用户给出的图像、图注、图例和正文提及，用简体中文写出可与正文一起检索的图像说明。不要编造图中看不清的数字，不要输出 Markdown 标题或列表。"
+            }
+          ],
+          "run": [
+            {
+              "name": "storage",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": ""
+            },
+            {
+              "name": "input_key",
+              "default_value": "raw_content",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": "vqa_input"
+            },
+            {
+              "name": "output_key",
+              "default_value": "generated_content",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": "figure_description"
+            }
+          ]
+        },
+        "location": [
+          680.0,
+          40.0
+        ],
+        "comment": "Vision model writes a Chinese figure description from image + caption context."
+      },
+      {
+        "name": "PandasOperator",
+        "params": {
+          "init": [
+            {
+              "name": "process_fn",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": [
+                "def assemble_figure_blocks(df):\n    \"\"\"Quality-check descriptions, build KB blocks, merge into export by figure_id.\"\"\"\n    import json\n    import re\n    import unicodedata\n    from pathlib import Path\n\n    EXPORT_PATH = r\"{{FIGURE_EXPORT_PATH}}\"\n    PIPELINE_VERSION = \"kb-figure-2.0.0\"\n    MIN_DESC_CHARS = 30\n\n    if df is None:\n        return df\n    out = df.copy()\n    if \"vqa_input\" in out.columns:\n        out = out.drop(columns=[\"vqa_input\"])\n    if getattr(out, \"empty\", True):\n        out[\"figure_exported\"] = False\n        return out\n\n    refusal_re = re.compile(\n        r\"(无法(查看|识别|看到|访问)|看不到(图|图片|图像)|没有(提供|收到)(图|图片|图像)|\"\n        r\"I\\s*(can(?:no|')t|am unable to)\\s*(see|view)|as an AI)\",\n        re.I,\n    )\n    num_re = re.compile(r\"\\d+(?:\\.\\d+)?\")\n\n    def plain(text):\n        t = str(text or \"\")\n        m = re.search(r\"<answer>(.*?)</answer>\", t, re.S)\n        if m:\n            t = m.group(1)\n        t = re.sub(r\"<think>.*?</think>\", \"\", t, flags=re.S)\n        t = re.sub(r\"^\\s*#+\\s*\", \"\", t, flags=re.M)\n        t = re.sub(r\"^\\s*(?:[-*•]|\\d+[.、)])\\s*\", \"\", t, flags=re.M)\n        t = re.sub(r\"\\*\\*(.*?)\\*\\*\", r\"\\1\", t)\n        t = re.sub(r\"\\s*\\n\\s*\", \"\", t)\n        return unicodedata.normalize(\"NFKC\", t).strip()\n\n    def nums(text):\n        return {n.rstrip(\"0\").rstrip(\".\") if \".\" in n else n for n in num_re.findall(unicodedata.normalize(\"NFKC\", str(text or \"\")))}\n\n    def col(name):\n        return out[name] if name in out.columns else [\"\"] * len(out)\n\n    descs, oks, reasons, invented, blocks = [], [], [], [], []\n    for label, caption, caption_en, legend, mentions, desc_raw, image_path in zip(\n        col(\"figure_label\"), col(\"caption\"), col(\"caption_en\"), col(\"legend\"),\n        col(\"body_mentions\"), col(\"figure_description\"), col(\"image_path\"),\n    ):\n        desc = plain(desc_raw)\n        reason = \"\"\n        if not desc:\n            reason = \"empty\"\n        elif refusal_re.search(desc):\n            reason = \"refusal\"\n        elif len(desc) < MIN_DESC_CHARS:\n            reason = \"too_short\"\n        allowed = nums(caption) | nums(caption_en) | nums(legend) | nums(mentions) | nums(label)\n        new = sorted(nums(desc) - allowed)\n        descs.append(desc)\n        oks.append(reason == \"\")\n        reasons.append(reason)\n        invented.append(\",\".join(new))\n        lines = [\"[%s]\" % (str(label or \"\").strip() or \"插图\")]\n        lines.append(\"图注：%s\" % (str(caption or \"\").strip() or \"（无）\"))\n        if str(legend or \"\").strip():\n            lines.append(\"图例：%s\" % str(legend).strip())\n        lines.append(\"图像说明：%s\" % (desc or \"（模型未返回说明）\"))\n        lines.append(\"原图：%s\" % str(image_path or \"\").strip())\n        blocks.append(\"\\n\".join(lines))\n\n    out[\"figure_description\"] = descs\n    out[\"desc_ok\"] = oks\n    out[\"desc_fail_reason\"] = reasons\n    out[\"invented_numbers\"] = invented\n    out[\"figure_block\"] = blocks\n    out[\"kb_text\"] = blocks\n    out[\"block_type\"] = \"figure\"\n    out[\"kb_id\"] = col(\"figure_id\")\n    out[\"pipeline_version\"] = PIPELINE_VERSION\n\n    keep = [c for c in (\n        \"kb_id\", \"figure_id\", \"block_type\", \"source\", \"kind\", \"doc_type\", \"year\", \"title\",\n        \"text_path\", \"image_path\", \"image_sha1\", \"figure_label\", \"figure_kind\",\n        \"caption\", \"caption_en\", \"legend\", \"body_mentions\", \"figure_description\",\n        \"desc_ok\", \"desc_fail_reason\", \"invented_numbers\", \"figure_block\", \"kb_text\",\n        \"pipeline_version\",\n    ) if c in out.columns]\n\n    path = Path(EXPORT_PATH)\n    path.parent.mkdir(parents=True, exist_ok=True)\n    merged = {}\n    if path.is_file():\n        for line in path.read_text(encoding=\"utf-8\", errors=\"ignore\").splitlines():\n            try:\n                rec = json.loads(line)\n            except Exception:\n                continue\n            key = rec.get(\"figure_id\") or rec.get(\"image_path\")\n            if key:\n                merged[key] = rec\n    for rec in out.loc[:, keep].to_dict(orient=\"records\"):\n        key = rec.get(\"figure_id\") or rec.get(\"image_path\")\n        old = merged.get(key)\n        # Never replace a good description with a failed retry\n        if old and old.get(\"desc_ok\") and not rec.get(\"desc_ok\"):\n            continue\n        merged[key] = rec\n    with path.open(\"w\", encoding=\"utf-8\") as f:\n        for rec in merged.values():\n            f.write(json.dumps(rec, ensure_ascii=False) + \"\\n\")\n\n    extract_stats = {}\n    stats_path = Path(EXPORT_PATH + \".extract_stats.json\")\n    if stats_path.is_file():\n        try:\n            extract_stats = json.loads(stats_path.read_text(encoding=\"utf-8\"))\n        except Exception:\n            extract_stats = {}\n    report = {\n        \"pipeline_version\": PIPELINE_VERSION,\n        \"export_path\": str(path),\n        \"extract\": extract_stats,\n        \"described_this_run\": int(len(out)),\n        \"desc_ok\": int(sum(oks)),\n        \"desc_failed\": {r: reasons.count(r) for r in sorted(set(reasons)) if r},\n        \"with_invented_numbers\": int(sum(1 for x in invented if x)),\n        \"export_total_rows\": len(merged),\n        \"export_desc_ok_total\": sum(1 for r in merged.values() if r.get(\"desc_ok\")),\n    }\n    Path(EXPORT_PATH + \".report.json\").write_text(\n        json.dumps(report, ensure_ascii=False, indent=2), encoding=\"utf-8\"\n    )\n\n    out[\"figure_exported\"] = True\n    out[\"figure_export_path\"] = str(path)\n    out[\"export_total_rows\"] = len(merged)\n    return out\n"
+              ]
+            }
+          ],
+          "run": [
+            {
+              "name": "storage",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": null
+            },
+            {
+              "name": "output_key",
+              "default_value": null,
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "value": "figure_block"
+            }
+          ]
+        },
+        "location": [
+          1000.0,
+          40.0
+        ],
+        "comment": "QA the description (empty/refusal/short/invented numbers), build figure block, merge into export by figure_id."
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+# canonical<TAB>variants separated by |
+# Chunks get the canonical term in glossary_terms when any variant appears.
+# The chunk text itself is never rewritten. Run scripts/sync_process_fns.py after editing.
+中国原子能科学研究院	原子能院|中国原子能院|原子能科学研究院|CIAE
+国际原子能机构(IAEA)	IAEA|国际原子能机构
+核电厂	核电站
+放射性废物	放废|放射性废弃物
+压水堆(PWR)	PWR|压水堆|压水反应堆
+快中子反应堆	快堆|快中子堆|快中子反应堆
+钠冷快堆(SFR)	SFR|钠冷快堆|钠冷快中子反应堆
+高温气冷堆(HTGR)	HTGR|高温气冷堆|高温堆
+加速器质谱(AMS)	AMS|加速器质谱
+激光诱导击穿光谱(LIBS)	LIBS|激光诱导击穿光谱
+中国散裂中子源(CSNS)	CSNS|中国散裂中子源
+中国数值堆(CVR)	CVR|中国数值堆|数值反应堆
+核临界安全	临界安全|核临界安全
+乏燃料	乏燃料|乏核燃料
