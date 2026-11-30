@@ -18,13 +18,13 @@ def prepare_kb_chunks(df):
     from pathlib import Path
     import pandas as pd
 
-    PIPELINE_VERSION = "kb-clean-2.2.0"
+    PIPELINE_VERSION = "kb-clean-2.2.1"
     PARSER_ID = "mineru+kbc"
     EXPORT_PATH = r"{{KB_EXPORT_PATH}}"
     GLOSSARY_JSON = r"""{{GLOSSARY_JSON}}"""
     MIN_CLEAN_RATIO = 0.35
     MIN_CONTAINMENT = 0.6
-    FALLBACK_STATUSES = ("failed", "truncated", "drifted", "negation_loss", "term_loss")
+    FALLBACK_STATUSES = ("failed", "prompt_leak", "truncated", "drifted", "negation_loss", "term_loss")
 
     if df is None:
         return df
@@ -47,6 +47,27 @@ def prepare_kb_chunks(df):
 
     neg_re = re.compile(r"不|未|无|非|没有|否|禁止|切勿")
     term_re = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9\-]{1,}|\d+[A-Za-z]+[A-Za-z0-9]*)")
+    latex_cmd_re = re.compile(r"\\[A-Za-z]+")
+    # The cleaner marks chunk-edge truncation with /*...*/ and sometimes echoes its own instructions
+    elision = "/*...*/"
+    leak_tail_re = re.compile(r"\n\s*Processing Steps:\s*\n\s*1\.\s*\[Tag Analysis\][\s\S]*$")
+    leak_re = re.compile(r"Processing Steps:|\[Tag Analysis\]|\[Reference Extraction\]|\[Final Output\]")
+
+    def sanitize(cleaned, raw):
+        if not isinstance(cleaned, str):
+            return cleaned
+        c = leak_tail_re.sub("", cleaned)
+        if elision in c and elision not in str(raw or ""):
+            c = c.replace(elision, "")
+        return c.rstrip()
+
+    image_caption_re = re.compile(r"\[Image:\s*([^\]]*)\]", re.I)
+    image_ref_re = re.compile(r"!?\[[^\]]*\]\([^)]*\)?|\]?\(?images/[^\s)\]]*\)?|\b[0-9a-f]{16,}\b(?:\.(?:jpg|jpeg|png))?", re.I)
+
+    def term_text(t):
+        t = image_caption_re.sub(r" \1 ", tag_re.sub("", str(t or "")))
+        t = image_ref_re.sub(" ", t)
+        return unicodedata.normalize("NFKC", latex_cmd_re.sub(" ", t))
     html_words = {
         "td", "tr", "th", "table", "tbody", "thead", "sub", "sup", "br", "span", "div",
         "img", "src", "alt", "http", "https", "www", "png", "jpg", "jpeg", "images",
@@ -57,6 +78,8 @@ def prepare_kb_chunks(df):
         c = str(cleaned if cleaned is not None else "").strip()
         if not c or c in ("None", "nan", "null"):
             return "failed"
+        if leak_re.search(c) and not leak_re.search(str(raw or "")):
+            return "prompt_leak"
         raw_len = len(visible(raw))
         c_len = len(visible(c))
         if raw_len >= 200 and c_len < raw_len * MIN_CLEAN_RATIO:
@@ -72,16 +95,17 @@ def prepare_kb_chunks(df):
             rn, cn = len(neg_re.findall(gr)), len(neg_re.findall(gc))
             if rn >= 3 and cn < rn * 0.6:
                 return "negation_loss"
-            raw_plain = unicodedata.normalize("NFKC", tag_re.sub("", str(raw or "")))
-            c_plain = unicodedata.normalize("NFKC", tag_re.sub("", c))
-            terms = {t for t in term_re.findall(raw_plain) if t.lower() not in html_words}
+            terms = {t for t in term_re.findall(term_text(raw)) if t.lower() not in html_words}
+            # MinerU often glues English words together; the cleaner re-spaces them
+            c_compact = re.sub(r"[\s\-^_{}]+", "", term_text(c)).lower()
             if len(terms) >= 5:
-                missing = [t for t in terms if t not in c_plain]
+                missing = [t for t in terms if re.sub(r"[\-^_{}]", "", t).lower() not in c_compact]
                 if len(missing) >= 3 and len(missing) / float(len(terms)) > 0.4:
                     return "term_loss"
         return "ok"
 
     if "cleaned_chunk" in out.columns and "raw_chunk" in out.columns:
+        out["cleaned_chunk"] = [sanitize(c, r) for c, r in zip(out["cleaned_chunk"], out["raw_chunk"])]
         out["clean_status"] = [clean_status(c, r) for c, r in zip(out["cleaned_chunk"], out["raw_chunk"])]
     else:
         out["clean_status"] = "ok"
@@ -106,6 +130,7 @@ def prepare_kb_chunks(df):
             except Exception:
                 stashed = pd.DataFrame()
             if len(stashed):
+                stashed["cleaned_chunk"] = [sanitize(c, r) for c, r in zip(stashed["cleaned_chunk"], stashed["raw_chunk"])]
                 stashed["clean_status"] = "ok"
                 stashed["clean_cached"] = True
                 out = pd.concat([out, stashed], ignore_index=True, sort=False)
@@ -224,8 +249,13 @@ def prepare_kb_chunks(df):
         except Exception:
             return s
 
+    math_span_re = re.compile(r"\$[^$]*\$|\{[\d\s.]+\}")
+    spaced_digits_re = re.compile(r"(?<=[\d.])\s+(?=[\d.])")
+
     def number_set(text):
-        return {normalize_number_token(m.group(0)) for m in num_re.finditer(str(text or "")) if normalize_number_token(m.group(0))}
+        # MinerU writes numbers inside formulas digit by digit: "$3 . 7 \times 1 0 ^ { 4 }$", "^ { 9 5 }"
+        t = math_span_re.sub(lambda m: spaced_digits_re.sub("", m.group(0)), str(text or ""))
+        return {normalize_number_token(m.group(0)) for m in num_re.finditer(t) if normalize_number_token(m.group(0))}
 
     # ---------- glossary (annotate, never rewrite) ----------
     try:
@@ -253,7 +283,13 @@ def prepare_kb_chunks(df):
         ("issue", r"(?:第\s*(\d+)\s*期|No\.?\s*(\d+))"),
         ("abstract", r"(?:摘\s*要|Abstract)\s*[:：]?\s*([^\n]{10,600})"),
         ("keywords", r"(?:关键词|关键字|Key\s*words?)\s*[:：]\s*([^\n]{2,200})"),
-        ("year", r"(?<!\d)((?:19|20)\d{2})\s*年\s*第\s*\d+\s*[卷期]"),
+        # 文章编号：1000-6931(2020)S0-0240-06 / DOI 10.16207/j.cnki.1009-4490.2017.01.010 / 2019年第3期
+        ("year", r"(?:文章编号|编号)\s*[:：]?\s*[\dA-Za-z\-]{4,12}\s*\(\s*(19[5-9]\d|20[0-3]\d)\s*\)"
+                 r"|\b10\.\d{4,9}/\S*?[./](19[5-9]\d|20[0-3]\d)[./,\-]"
+                 r"|(?<!\d)(19[5-9]\d|20[0-3]\d)\s*年\s*第\s*\d+\s*[卷期]"
+                 r"|收稿日期\s*[:：]?\s*(19[5-9]\d|20[0-3]\d)"
+                 r"|\(\s*(19[5-9]\d|20[0-3]\d)\s*年\s*\d{1,2}\s*月"
+                 r"|\b[A-Z]{3,}(19[5-9]\d|20[0-3]\d)-[A-Z0-9]"),
     )
 
     def extract_front(text):
@@ -334,13 +370,32 @@ def prepare_kb_chunks(df):
         return idx
 
     def locate(idx, raw):
-        compact_raw = re.sub(r"\s+", "", tag_re.sub("", str(raw or "")))
-        if not idx["compact"] or len(compact_raw) < 10:
+        # Chunk boundaries can cut through a tag, leaving "sup>" at the start or "<su" at the end
+        t = re.sub(r"^\s*/?[A-Za-z]{1,10}>", "", str(raw or ""))
+        t = re.sub(r"<[^>]*$", "", tag_re.sub("", t))
+        compact_raw = re.sub(r"\s+", "", t)
+        compact = idx["compact"]
+        if not compact or len(compact_raw) < 10:
             return None, None
-        at = idx["compact"].find(compact_raw[:30])
+        at = -1
+        for shift in (0, 40, 80, 160):
+            probe = compact_raw[shift:shift + 30]
+            if len(probe) < 10:
+                break
+            at = compact.find(probe)
+            if at >= 0:
+                at = max(0, at - shift)
+                break
         if at < 0:
             return None, None
-        end_at = idx["compact"].find(compact_raw[-30:], at)
+        end_at = -1
+        for shift in (0, 40, 80, 160):
+            probe = compact_raw[max(0, len(compact_raw) - 30 - shift):len(compact_raw) - shift]
+            if len(probe) < 10:
+                break
+            end_at = compact.find(probe, at)
+            if end_at >= 0:
+                break
         start = idx["pos"][at]
         end = idx["pos"][end_at] if end_at >= 0 else start
         return start, end

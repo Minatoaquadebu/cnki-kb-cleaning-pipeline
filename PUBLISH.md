@@ -13,7 +13,7 @@
 在 PowerShell：
 
 ```powershell
-cd D:\DataFlow-WebUI-main\share\cnki-kb-cleaning-pipeline
+cd <本仓库所在目录>\cnki-kb-cleaning-pipeline
 
 # 确认没有密钥
 Select-String -Path .\pipeline\*.json -Pattern "sk-" -SimpleMatch

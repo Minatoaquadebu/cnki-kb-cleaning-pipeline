@@ -70,6 +70,16 @@ def test_fidelity_number_format_not_invented(prepare):
     assert int(out.iloc[0]["invented_number_count"]) == 0
 
 
+def test_spaced_digits_in_formulas_not_invented(prepare):
+    raw = "含 $^ 3 \\mathrm { H } < 3 . 7 \\times 1 0 ^ { 4 } \\mathrm { B q } / \\mathrm { L } )$，温度 $7 0 0 ~ ^ { \\circ } \\mathrm { C }$"
+    cleaned = "含 ³H < 3.7×10^4 Bq/L)，温度 700 °C"
+    out = prepare(pd.DataFrame([row(raw, cleaned)]))
+    assert out.iloc[0]["invented_numbers"] == ""
+    unpaired = "约 $4 kg，同位素有 ^ { 9 5 } \\mathrm { M o } 、^ { 9 7 } Mo 和 ^ { 1 0 0 } Mo"
+    out = prepare(pd.DataFrame([row(unpaired, "约 4 kg，同位素有 95Mo、97Mo 和 100Mo")]))
+    assert out.iloc[0]["invented_numbers"] == ""
+
+
 def test_fidelity_severe_many_new_numbers(prepare):
     out = prepare(pd.DataFrame([row("实验完成。", "实验得到 11、22、33、44、55 五个结果。")]))
     assert bool(out.iloc[0]["fidelity_severe"]) is True
@@ -115,6 +125,32 @@ def test_term_loss(prepare):
     raw = "采用 PWR 与 HTGR 堆型，使用 LIBS、AMS 和 ICP-MS 测量 U235 含量。"
     cleaned = "采用压水堆与高温气冷堆两种堆型，使用激光光谱、加速器质谱和质谱联用测量铀含量。"
     assert status_of(prepare, raw, cleaned)["clean_status"] == "term_loss"
+
+
+def test_elision_marker_and_leaked_instructions_removed(prepare):
+    leak = "\n\nProcessing Steps:\n1. [Tag Analysis] Classify markup tags\n2. [Reference Extraction] Isolate images/tables\n5. [Final Output] Generate cleaned text"
+    r = status_of(prepare, BODY, BODY + " /*...*/" + leak)
+    assert r["clean_status"] == "ok"
+    assert "/*...*/" not in r["kb_text"] and "Processing" not in r["kb_text"]
+
+
+def test_prompt_leak_inside_text_falls_back(prepare):
+    r = status_of(prepare, BODY, "Processing Steps: [Tag Analysis] " + BODY)
+    assert r["clean_status"] == "prompt_leak"
+    assert r["kb_text"] == BODY
+
+
+def test_term_check_tolerates_respacing_captions_and_superscripts(prepare):
+    raw = (
+        "Thethree popularastrophysicalmethods were reviewed，处理能力为1m<sup>3</sup>，"
+        "![](images/3e3fd3c6ad384dafa9a7bbb9609912e59a1bfaee818dc95a5bd09ecb8dccccc5.jpg) "
+        "a—PSNR；b—NMSE；c—SSIM 图7 各算法对比 \\Sigma"
+    )
+    cleaned = (
+        "The three popular astrophysical methods were reviewed，处理能力为1m^3，\n\n"
+        "[Image: a—PSNR; b—NMSE; c—SSIM 图7 各算法对比] Σ"
+    )
+    assert status_of(prepare, raw, cleaned)["clean_status"] == "ok"
 
 
 def test_faithful_cleaning_is_ok(prepare):
@@ -213,15 +249,34 @@ def test_locate_with_tags_fullwidth_numbering_and_english_title(prepare, tmp_pat
         {"type": "text", "text": "表后说明文字，描述燃料组件在不同工况下的温度分布特征。", "page_idx": 1},
     ]
     (doc / "a_content_list.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-    out = prepare(pd.DataFrame([row(chunk, source="x.pdf", kind="cnki", text_path=str(doc / "full.md"))]))
+    out = prepare(pd.DataFrame([
+        row(chunk, source="x.pdf", kind="cnki", text_path=str(doc / "full.md")),
+        row("tr></table>\n\n表后说明文字，描述燃料组件在不同工况下的温度分布特征。<su",
+            source="x.pdf", kind="cnki", text_path=str(doc / "full.md")),
+    ]))
     assert out.iloc[0]["section_path"] == "2 方法 › 2.1 测量"
     assert pd.notna(out.iloc[0]["page_start"])
+    assert int(out.iloc[1]["page_start"]) == 2
 
 
 def test_term_check_ignores_markup(prepare):
     raw = "测得 CO<sub>2</sub>、NO<sub>x</sub>、SO<sub>2</sub>、H<sub>2</sub>O 与 CH<sub>4</sub> 的浓度变化，PWR 工况。"
     cleaned = "测得 CO2、NOx、SO2、H2O 与 CH4 的浓度变化，PWR 工况。"
     assert status_of(prepare, raw, cleaned)["clean_status"] == "ok"
+
+
+@pytest.mark.parametrize("front,year", [
+    ("中图分类号：TL249 文献标志码 <sub>：</sub>A 文章编号 <sub>：</sub>1000－6931（2020）S0－0240－06", "2020"),
+    ("DOI: 10.16207/j.cnki.1009-4490.2017.01.010", "2017"),
+    ("doi:10.19964/j.issn.1006-4990.2024-0030", "2024"),
+    ("doi:10.3969/j.issn.2095-6223.2015.06.001", "2015"),
+    ("核化学与放射化学 2019年第3期", "2019"),
+])
+def test_year_from_front_matter(prepare, tmp_path, front, year):
+    p = tmp_path / "full.md"
+    p.write_text("# 某研究进展\n\n" + front + "\n\n" + BODY, encoding="utf-8")
+    out = prepare(pd.DataFrame([row(BODY, source=str(p), kind="cnki", text_path=str(p))]))
+    assert out.iloc[0]["year"] == year
 
 
 def test_page_empty_without_mineru_output(prepare):
@@ -287,6 +342,16 @@ def test_all_rejected_keeps_placeholder_then_dropped(tmp_path):
     assert len(prep(out)) == 0
 
 
+def test_short_chunks_merged_without_overlap(tmp_path):
+    stitch = load("03_stitch_broken_tables.py", "stitch_broken_tables")
+    overlap = "相邻两块之间由切块器重复保留的一段交界文字。"
+    a = BODY + overlap
+    b = overlap + "结论很短。"
+    c = "另一篇文献的短块。"
+    out = stitch(pd.DataFrame([row(a), row(b), row(c, source="b.md")]))
+    assert list(out["raw_chunk"]) == [BODY + overlap + "结论很短。", c]
+
+
 def cache_key(raw: str) -> str:
     return hashlib.sha1(("kbc-zh-v1\n" + raw).encode("utf-8")).hexdigest()
 
@@ -337,6 +402,17 @@ def test_quality_gate_drops_classified(tmp_path):
     assert [r["drop_reason"] for r in read_jsonl(Path(str(export) + ".rejects.jsonl"))] == ["classified_marker"]
 
 
+def test_quality_gate_keeps_equations_with_low_ngram_score():
+    gate = load("08_quality_gate.py", "quality_gate")
+    eq = "$$ \\varphi_ {\\mathrm{y}} (z) \\cdot \\frac {\\partial y _ {\\mathrm{w}} (z)}{\\partial t} = E _ {\\mathrm{y}} \\cdot \\frac {\\partial^ {2} y _ {\\mathrm{w}} (z)}{\\partial z^2} $$"
+    noise = "重复内容重复内容" * 20
+    df = pd.DataFrame([
+        {"cleaned_chunk": eq, "NgramScore": 0.5, "LineDupRatio": 0.0},
+        {"cleaned_chunk": noise, "NgramScore": 0.3, "LineDupRatio": 0.0},
+    ])
+    assert list(gate(df)["cleaned_chunk"]) == [eq]
+
+
 def test_keep_references_en(keep_body):
     df = pd.DataFrame({"cleaned_chunk": [
         "这是正文段落，包含足够多的汉字用于通过长度检查。" * 5,
@@ -383,7 +459,20 @@ def test_export_exact_and_near_dedupe(tmp_path):
     assert sorted(r["kb_id"] for r in lines) == ["1", "4"]
     assert int(out.iloc[0]["dedupe_dropped"]) == 2
     assert all(r["simhash"] and r["text_hash"] for r in lines)
-    assert lines[0]["pipeline_version"] == "kb-clean-2.2.0"
+    assert lines[0]["pipeline_version"].startswith("kb-clean-2.2")
+
+
+def test_export_markup_does_not_cause_false_near_dupes(tmp_path):
+    export = tmp_path / "kb.jsonl"
+    fn = load("10_export_kb_corpus.py", "export_kb_corpus", export)
+
+    def soup(words):
+        return "".join(f"{w[:2]}<sub>{w[2:]}</sub> " for w in words)
+
+    a = soup(("development computer simulation plutonium stripping reduction model " * 3).split())
+    b = soup(("universe cosmology hubble constant measurement uncertainty galaxy " * 3).split())
+    fn(pd.DataFrame([export_rec(a, "a.pdf", "pdf", "1"), export_rec(b, "b.pdf", "pdf", "2")]))
+    assert len(read_jsonl(export)) == 2
 
 
 def test_export_writes_strict_json(tmp_path):

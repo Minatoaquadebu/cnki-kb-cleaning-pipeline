@@ -5,6 +5,7 @@ def quality_gate(df):
     failing rule is the recorded reason.
     """
     import json
+    import re
     from pathlib import Path
 
     EXPORT_PATH = r"{{KB_EXPORT_PATH}}"
@@ -32,7 +33,9 @@ def quality_gate(df):
             return "table_fragment"
         if low.count("<table") > low.count("</table"):
             return "unclosed_table"
-        if ngram is not None and ngram == ngram and float(ngram) < MIN_NGRAM_SCORE:
+        # LaTeX (\mathrm{...} _ {...}) repeats by nature; equations are not boilerplate
+        latex_heavy = len(re.findall(r"\\[A-Za-z]+", t)) >= 6
+        if not latex_heavy and ngram is not None and ngram == ngram and float(ngram) < MIN_NGRAM_SCORE:
             return "repetitive_ngrams"
         if linedup is not None and linedup == linedup and float(linedup) > MAX_LINE_DUP:
             return "duplicate_lines"

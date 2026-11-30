@@ -26,6 +26,7 @@ TARGETS: Dict[str, Tuple[str, str]] = {
     "bab85d76-6abd-428e-acc2-9d987fa1785e": ("text", "cnki_wechat_trial4.jsonl"),
     "5858ed12-2567-46b8-8601-94a1c4e25973": ("text", "cnki_papers_full.jsonl"),
     "cdedf66e-bff2-4d27-a7b2-a7db7bca58e1": ("text", "github_pack_test.jsonl"),
+    "b16044e9-df7c-4c84-8453-731446e9a639": ("text", "cnki_trial12.jsonl"),
     "efb127e9-a0c9-4f7f-b111-a8c19f1f930c": ("figure", "cnki_figure_blocks.jsonl"),
     "486870a4-5d9e-4a76-a9b3-a35d398ab29c": ("figure", "cnki_figure_blocks_trial10.jsonl"),
 }

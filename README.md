@@ -4,7 +4,7 @@
 
 本包从院发 CNKI 清洗实践中抽离，**不含 API Key、不含本机绝对路径、不含真实论文原文**。样例文本为虚构演示数据。
 
-**版本 2.2.0（kb-clean-2.2）**：文档级准入、敏感信息脱敏与密级拦截、章节路径与页码溯源、语义漂移/否定词/术语保真、跨批次近重、术语表标注、离线评测；`process_fns/` 为唯一源码真相，改完后必须 `python scripts/sync_process_fns.py`。
+**版本 2.2.1（kb-clean-2.2）**：文档级准入、敏感信息脱敏与密级拦截、章节路径与页码溯源、语义漂移/否定词/术语保真、跨批次近重、术语表标注、离线评测；`process_fns/` 为唯一源码真相，改完后必须 `python scripts/sync_process_fns.py`。
 
 ## 管线做什么
 
@@ -12,7 +12,7 @@
 
 1. **FileOrURLToMarkdownConverterAPI** — PDF 经 MinerU 转 Markdown（已有 md 可跳过解析逻辑，直接给 `text_path`）
 2. **KBCChunkGenerator** — `bert-base-chinese`，`chunk_size`/`chunk_overlap` 为 **token** 预算（默认 1600/240），recursive
-3. **stitch_broken_tables** — 先做**文档级准入**（整篇丢弃：解析为空 `empty_parse`、乱码 `garbled_parse`、碎片化 `fragmented_parse`、带密级标记 `classified_marker`、非论文条目如目录/征稿/启事/简讯/更正 `non_article`），再合并被切断的 HTML 表；原文已在清洗缓存里的块不再送 LLM
+3. **stitch_broken_tables** — 先做**文档级准入**（整篇丢弃：解析为空 `empty_parse`、乱码 `garbled_parse`、碎片化 `fragmented_parse`、带密级标记 `classified_marker`、非论文条目如目录/征稿/启事/简讯/更正 `non_article`），再合并被切断的 HTML 表和过短的块（去掉标签后不足 120 字的块并入相邻块，合并后不超过 2000 字，并去掉相邻块的重叠部分）；原文已在清洗缓存里的块不再送 LLM
 4. **KBCTextCleaner** — LLM 清洗（中文 `KnowledgeCleanerPrompt`）
 5. **prepare_kb_chunks** — 保真判定、回退原文、表转 MD、元数据、页眉页脚与官微模板句（关注我们/扫码/阅读原文/编辑：…）清理、个人信息脱敏、章节路径与页码、跨块表头/表题补齐、术语标注
 6. **NgramSampleEvaluator** — 重复度评分
@@ -28,12 +28,17 @@
 | `clean_status` | 判定 |
 |---|---|
 | `failed` | LLM 请求失败或返回空 |
+| `prompt_leak` | 输出里混入了清洗提示词本身（`Processing Steps:` / `[Tag Analysis]` 等）；若只是追加在末尾，会直接切掉，不回退 |
 | `truncated` | 清洗后不到原文 35% |
 | `drifted` | 清洗结果的字二元组只有不到 60% 能在原文找到（改写过度/串文） |
 | `negation_loss` | 原文否定词（不/未/无/非/禁止…）≥3 个，清洗后少了 40% 以上而篇幅基本没减 |
 | `term_loss` | 原文英文术语/缩写/单位 ≥5 个，清洗后丢了 40% 以上 |
 
 数字编造（清洗后出现原文没有的数字）仍由 `invented_numbers` / `fidelity_severe` 记录，严重时在 quality_gate 丢弃。
+
+术语比对会忽略空格、连字符、上下标写法（`m<sup>3</sup>` 与 `m^3`）、LaTeX 命令和图片链接，因为 LLM 常把 MinerU 粘连的英文（`Thethree`）重新分词，这不算丢失。清洗器在块被切断处加的 `/*...*/` 会被删掉，不再导致整块丢弃。
+
+阈值在 12 篇真实论文（700 块，DeepSeek 清洗）上校准过：99.5% 的块字二元组包含率在 0.87 以上，0.6 的漂移阈值只命中提示词泄漏；有否定词的块清洗后否定词全部保留，没有误报；校准后回退原文的块只剩原文本身就是 `<sub>` 乱码的 2 块。
 
 ### 敏感信息
 
@@ -275,7 +280,7 @@ python -m pytest tests/ -q
 ## 注意
 
 - 导出为增量合并：本批出现的文献会整篇替换旧块，其他文献保留；若要全新文件请换 `--export-path` 或先删旧 JSONL。
-- 元数据来自文件名 + 文档前 5000 字（`text_path`）的作者/摘要/关键词/卷期/DOI/一级标题，同一文献所有块共享；未做 Crossref 级抽取。
+- 元数据来自文件名 + 文档前 5000 字（`text_path`）的作者/摘要/关键词/卷期/DOI/一级标题，同一文献所有块共享；未做 Crossref 级抽取。CNKI 文件名不含年份，`year` 依次取自文件名、「文章编号 …(2020)」、DOI 中的年份段、「2019年第3期」、收稿日期和会议编号；在 199 篇院发论文上覆盖约 71%，其余首页本身没有年份。
 - 章节与页码靠把块文本回贴到 `full.md` 定位；LLM 清洗前的原文用于定位，所以清洗改写不影响，但 MinerU 输出缺失时这些字段为空。
 - 文档准入的「非论文」判定只对 CNKI 来源生效，且篇幅 ≥8000 字或出现「摘要/关键词/引言」的文献不会被判为非论文。
 - LLM 步骤仍受 Serving/Ray 调度约束；后处理已去掉脆弱硬删，但不是多进程并行重写。

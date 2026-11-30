@@ -21,6 +21,8 @@ def stitch_broken_tables(df):
     MIN_DOC_CHARS = 300
     MAX_GARBLE_RATIO = 0.25
     MAX_SHORT_LINE_RATIO = 0.4
+    MIN_CHUNK_CHARS = 120
+    MAX_MERGED_CHARS = 2000
 
     if df is None or getattr(df, "empty", True) or "raw_chunk" not in df.columns:
         return df
@@ -100,6 +102,16 @@ def stitch_broken_tables(df):
             return True
         return s.startswith(("td>", "/td>", "tr>", "/tr>", "</td", "</tr", "th>", "/th>"))
 
+    def too_short(text):
+        return len(re.sub(r"\s+|<[^>]*>", "", str(text or ""))) < MIN_CHUNK_CHARS
+
+    def join(prev, text):
+        # Consecutive chunks overlap; drop the repeated head of the second one
+        for k in range(min(len(prev), len(text), 800), 19, -1):
+            if prev.endswith(text[:k]):
+                return prev + text[k:]
+        return prev + "\n" + text
+
     out = []
     buf = None
     for rec in gated.to_dict(orient="records"):
@@ -109,9 +121,11 @@ def stitch_broken_tables(df):
             continue
         prev = str(buf.get("raw_chunk") or "")
         same = buf.get("source") == rec.get("source")
-        if same and (broken(prev) or broken(text)) and (len(prev) + len(text) < 12000):
+        table = (broken(prev) or broken(text)) and len(prev) + len(text) < 12000
+        short = (too_short(prev) or too_short(text)) and len(prev) + len(text) < MAX_MERGED_CHARS
+        if same and (table or short):
             merged = dict(buf)
-            merged["raw_chunk"] = prev + "\n" + text
+            merged["raw_chunk"] = join(prev, text)
             buf = merged
         else:
             out.append(buf)

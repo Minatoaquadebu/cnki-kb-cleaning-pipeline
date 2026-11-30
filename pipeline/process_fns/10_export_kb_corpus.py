@@ -13,7 +13,7 @@ def export_kb_corpus(df):
     import re
     from pathlib import Path
 
-    PIPELINE_VERSION = "kb-clean-2.2.0"
+    PIPELINE_VERSION = "kb-clean-2.2.1"
     EXPORT_PATH = r"{{KB_EXPORT_PATH}}"
     MAX_HAMMING = 3
     BANDS = 4
@@ -30,7 +30,9 @@ def export_kb_corpus(df):
         out["kb_text"] = out["cleaned_chunk"] if "cleaned_chunk" in out.columns else ""
 
     def norm_text(t):
-        return re.sub(r"\s+", "", str(t or "").lower())
+        # Markup (<sub>/<sup> soup from MinerU, image links) would dominate the n-grams
+        t = re.sub(r"!\[[^\]]*\]\([^)]*\)|\[Image:[^\]]*\]|<[^>]*>", "", str(t or ""))
+        return re.sub(r"\s+", "", t.lower())
 
     def text_hash(t):
         n = norm_text(t)
